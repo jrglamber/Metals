@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict
 
 import metals_live_basket_entrypoint as base
+from metals_observability_patch import build_manager_audit
 
 analysis = base.analysis
 core = base.core
@@ -78,28 +79,8 @@ def _aggregate_live_accounting() -> Dict[str, Any]:
 
 
 def _live_trade_observability() -> Dict[str, Any]:
-    """Read-only per-trade manager audit. Never sends, changes or closes orders."""
-    broker=core.metals_xau_live_broker_snapshot(include_account_summary=False) or {}
-    broker_by_id={_ss(t.get("id")):t for t in broker.get("owned_open_trades") or []}
-    rows=[]
-    with core.get_conn() as conn:
-        try: links=[dict(r) for r in conn.execute("SELECT * FROM metals_xau_live_trade_links WHERE status='OPEN' ORDER BY id").fetchall()]
-        except Exception: links=[]
-    now=datetime.now(timezone.utc)
-    for link in links:
-        tid=_ss(link.get("broker_trade_id") or link.get("trade_id") or link.get("oanda_trade_id")); bt=broker_by_id.get(tid,{})
-        side=_ss(link.get("side")).lower() or ("short" if _sf(bt.get("currentUnits"))<0 else "long")
-        opened=_dt(link.get("opened_at_utc") or link.get("open_time") or bt.get("openTime")); age_h=None
-        if opened:
-            if opened.tzinfo is None: opened=opened.replace(tzinfo=timezone.utc)
-            age_h=max(0.0,(now-opened).total_seconds()/3600.0)
-        metrics={}
-        try: metrics=core._metals_xau_live_trade_metrics(link, bt) or {}
-        except Exception as exc: metrics={"metrics_error":f"{type(exc).__name__}: {exc}"}
-        policy=_ss(link.get("active_exit_policy") or link.get("exit_policy"))
-        rows.append({"trade_id":tid,"side":side,"age_hours":age_h,"mature_48h":bool(age_h is not None and age_h>=48.0),"policy":policy,"entry_price":_sf(link.get("entry_price") or bt.get("price")),"current_price":_sf(metrics.get("current_price") or metrics.get("price")),"current_r":_sf(metrics.get("current_r")),"mfe_r":_sf(metrics.get("mfe_r")),"mae_r":_sf(metrics.get("mae_r")),"broker_unrealized_pl":_sf(bt.get("unrealizedPL")),"manager_metrics":metrics})
-    shorts=[r for r in rows if r["side"]=="short"]; mature=[r for r in shorts if r["mature_48h"]]
-    return {"ok":bool(broker.get("ok",True)),"scope":"READ_ONLY_LIVE_XAU_MANAGER_AUDIT","execution_mutated":False,"open_count":len(rows),"short_count":len(shorts),"mature_short_count":len(mature),"mature_short_with_positive_mfe":sum(1 for r in mature if r["mfe_r"]>0),"trades":rows,"time_utc":now.isoformat()}
+    """Read-only per-trade manager audit; same evidence as the analysis route."""
+    return build_manager_audit(core)
 
 
 @core.app.get("/api/live-xau-accounting-full")
@@ -122,8 +103,8 @@ _OBS_UI=r'''
 <style id="pep-metals-observability-style">.pep-obs{margin:10px 0}.pep-obs table{width:100%;border-collapse:collapse;font-size:.82rem}.pep-obs th,.pep-obs td{padding:6px;border-bottom:1px solid rgba(255,255,255,.08);text-align:left}.pep-obs-note{opacity:.75}</style>
 <script id="pep-metals-observability-script">
 (function(){
- function n(x,d){var v=Number(x);return Number.isFinite(v)?v.toFixed(d==null?2:d):'—';}
- function apply(){var host=document.getElementById('pep-live-xau-ops-v2')||document.getElementById('pep-live-basket-manager');if(!host)return false;if(document.getElementById('pep-live-xau-manager-audit-ui'))return true;var d=document.createElement('details');d.id='pep-live-xau-manager-audit-ui';d.className='pep-obs';d.innerHTML='<summary>Live XAU Trade Manager Audit — read only</summary><div class="pep-obs-body"><div class="pep-obs-note">Loading per-trade manager state…</div></div>';host.appendChild(d);d.open=false;fetch('/api/live-xau-manager-audit',{cache:'no-store'}).then(function(r){return r.json();}).then(function(x){var b=d.querySelector('.pep-obs-body');if(!x||!x.ok){b.innerHTML='<div>Manager audit unavailable.</div>';return;}var h='<div class="pep-obs-note">Observability only — no execution changes. Mature XAU SHORT: '+x.mature_short_count+'; with positive MFE: '+x.mature_short_with_positive_mfe+'.</div><table><thead><tr><th>ID</th><th>Side</th><th>Age</th><th>Policy</th><th>Current R</th><th>MFE</th><th>MAE</th><th>Open P/L</th></tr></thead><tbody>';(x.trades||[]).forEach(function(t){h+='<tr><td>'+t.trade_id+'</td><td>'+String(t.side).toUpperCase()+'</td><td>'+n(t.age_hours,1)+'h</td><td>'+(t.policy||'—')+'</td><td>'+n(t.current_r,2)+'R</td><td>'+n(t.mfe_r,2)+'R</td><td>'+n(t.mae_r,2)+'R</td><td>£'+n(t.broker_unrealized_pl,2)+'</td></tr>';});b.innerHTML=h+'</tbody></table>';}).catch(function(){d.querySelector('.pep-obs-body').innerHTML='<div>Manager audit unavailable.</div>';});return true;}
+ function n(x,d){if(x===null||x===undefined||x==='')return '—';var v=Number(x);return Number.isFinite(v)?v.toFixed(d==null?2:d):'—';}
+ function apply(){var host=document.getElementById('pep-live-xau-ops-v2')||document.getElementById('pep-live-basket-manager');if(!host)return false;if(document.getElementById('pep-live-xau-manager-audit-ui'))return true;var d=document.createElement('details');d.id='pep-live-xau-manager-audit-ui';d.className='pep-obs';d.innerHTML='<summary>Live XAU Trade Manager Audit — read only</summary><div class="pep-obs-body"><div class="pep-obs-note">Loading per-trade manager state…</div></div>';host.appendChild(d);d.open=false;fetch('/api/live-xau-manager-audit',{cache:'no-store'}).then(function(r){return r.json();}).then(function(x){var b=d.querySelector('.pep-obs-body');if(!x||!x.open_links_ok){b.innerHTML='<div>Manager audit unavailable.</div>';return;}var h='<div class="pep-obs-note">Observability only — no execution changes. Maturity requires 48 completed 1H candles; clock age includes weekends. '+(x.ok?'':'Incomplete evidence; confirmed counts only. ')+'Mature XAU SHORT: '+n(x.mature_short_count,0)+'; with positive MFE: '+n(x.mature_short_with_positive_mfe,0)+'; unknown maturity: '+n(x.maturity_unknown_count,0)+'.</div><table><thead><tr><th>ID</th><th>Side</th><th>Age (clock)</th><th>Completed candles</th><th>Policy</th><th>Current R</th><th>MFE</th><th>MAE</th><th>Open P/L</th></tr></thead><tbody>';(x.trades||[]).forEach(function(t){h+='<tr><td>'+t.trade_id+'</td><td>'+String(t.side).toUpperCase()+'</td><td>'+n(t.age_hours,1)+'h</td><td>'+n(t.hold_candles,0)+'/48</td><td>'+(t.policy||'—')+'</td><td>'+n(t.current_r,2)+'R</td><td>'+n(t.mfe_r,2)+'R</td><td>'+n(t.mae_r,2)+'R</td><td>£'+n(t.broker_unrealized_pl,2)+'</td></tr>';});b.innerHTML=h+'</tbody></table>';}).catch(function(){d.querySelector('.pep-obs-body').innerHTML='<div>Manager audit unavailable.</div>';});return true;}
  var tries=0,t=setInterval(function(){tries++;if(apply()||tries>40)clearInterval(t);},250);apply();
 })();
 </script>
@@ -138,3 +119,4 @@ def _rewrite_dashboard_version(body:bytes,content_type:str)->bytes:
     except Exception: return body
 analysis._rewrite_dashboard_version=_rewrite_dashboard_version
 app=analysis.app
+
