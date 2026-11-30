@@ -1,0 +1,27 @@
+name: Metals XAU manager audit
+on:
+  pull_request:
+    paths:
+      - 'metals_observability_patch.py'
+      - 'metals_live_dashboard_v2.py'
+      - 'test_metals_manager_audit.py'
+      - '.github/workflows/metals-manager-audit-tests.yml'
+  push:
+    branches: [recovery-pre-analysis-contract-20261010]
+    paths:
+      - 'metals_observability_patch.py'
+      - 'metals_live_dashboard_v2.py'
+      - 'test_metals_manager_audit.py'
+      - '.github/workflows/metals-manager-audit-tests.yml'
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m py_compile metals_observability_patch.py metals_live_dashboard_v2.py
+      - run: python -m unittest -v test_metals_manager_audit
+
