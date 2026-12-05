@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import threading
 import math
+import json
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
@@ -126,6 +127,9 @@ def install(core: Any, app: Any) -> Dict[str, Any]:
     # Preserve favourable intrahour excursion for MFE25 between polling passes.
     mfe_cache: Dict[str, float] = {}
 
+    # Deduplicate sparse audit writes within this process by UTC-hour event key.
+    audit_seen: Dict[str, str] = {}
+
     status: Dict[str, Any] = {
         "installed": True,
         "version": VERSION,
@@ -149,11 +153,79 @@ def install(core: Any, app: Any) -> Dict[str, Any]:
         "integrity_errors": 0,
     }
 
+    try:
+        with core.get_conn() as _audit_conn:
+            _audit_conn.execute("""CREATE TABLE IF NOT EXISTS metals_protection_observation_audit (
+                event_key TEXT PRIMARY KEY,
+                recorded_at_utc TEXT NOT NULL,
+                asset TEXT NOT NULL,
+                link_id TEXT,
+                broker_trade_id TEXT,
+                observation_hour_utc TEXT NOT NULL,
+                event_kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            )""")
+            _audit_conn.commit()
+        status["audit_table_ready"] = True
+    except Exception as _audit_init_exc:
+        status["audit_table_ready"] = False
+        status["last_audit_write_error"] = type(_audit_init_exc).__name__
+
     def integrity(message: str, **fields: Any) -> None:
         status["integrity_errors"] = int(status.get("integrity_errors") or 0) + 1
         payload = {"message": message, **fields}
         status["last_integrity_error"] = payload
         print(f"METALS_XAU_INTRAHOUR_INTEGRITY {payload}", flush=True)
+
+    def record_protection_observation(link: Dict[str, Any], metrics: Dict[str, Any],
+                                      candidate: Optional[Dict[str, Any]] = None,
+                                      event_kind: str = "SAMPLE") -> None:
+        """Persist sparse read-only MFE25/ATR2 observations; never writes broker orders."""
+        try:
+            broker_id = str(link.get("broker_trade_id") or "")
+            link_id = str(link.get("id") or "")
+            now = _utc_now()
+            bucket = now[:13]  # one retained sample per trade, event type and UTC hour
+            side = str(metrics.get("side") or link.get("side") or "long").lower()
+            hold = int(_f(core, metrics.get("hold_candles")) or 0)
+            current_r = _f(core, metrics.get("current_r"))
+            mfe_r = max(0.0, _f(core, metrics.get("mfe_r")) or 0.0)
+            mae_r = _f(core, metrics.get("mae_r"))
+            floor_r = mfe_r * 0.75 if side == "short" and hold >= MIN_HOLD_CANDLES and mfe_r > 0 else None
+            threshold = bool(floor_r is not None and current_r is not None and current_r <= floor_r)
+            cand = candidate if isinstance(candidate, dict) else {}
+            payload = {
+                "audit_only": True,
+                "policy": "MFE_GIVEBACK_25" if side == "short" else "ATR2_CHANDELIER",
+                "policy_version": VERSION,
+                "hold_candles": hold,
+                "minimum_hold_candles": MIN_HOLD_CANDLES,
+                "current_r": current_r, "mfe_r": mfe_r, "mae_r": mae_r,
+                "mfe_floor_r": floor_r,
+                "eligible": bool(hold >= MIN_HOLD_CANDLES and (mfe_r > 0 if side == "short" else True)),
+                "threshold_reached": threshold,
+                "candidate_eligible": cand.get("eligible"),
+                "candidate_reason": cand.get("reason"),
+                "candidate_stop_price": _f(core, cand.get("stop_price")),
+                "current_stop_price": _f(core, link.get("current_stop_price")),
+                "execution_authority": False,
+            }
+            event_key = f"XAU:{link_id}:{bucket}:{event_kind}"
+            event_scope = f"XAU:{link_id}:{event_kind}"
+            if not status.get("audit_table_ready") or audit_seen.get(event_scope) == bucket:
+                return
+            with core.get_conn() as conn:
+                conn.execute("""INSERT INTO metals_protection_observation_audit
+                    (event_key,recorded_at_utc,asset,link_id,broker_trade_id,
+                     observation_hour_utc,event_kind,payload_json)
+                    VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
+                    (event_key, now, "XAU", link_id, broker_id, bucket,
+                     event_kind, json.dumps(payload, default=str, separators=(",", ":"))))
+                conn.commit()
+            audit_seen[event_scope] = bucket
+        except Exception as exc:
+            status["audit_write_errors"] = int(status.get("audit_write_errors") or 0) + 1
+            status["last_audit_write_error"] = type(exc).__name__
 
     def refresh_price() -> Dict[str, Any]:
         try:
@@ -309,10 +381,17 @@ def install(core: Any, app: Any) -> Dict[str, Any]:
                     continue
                 hold = int(_f(core, metrics.get("hold_candles")) or 0)
                 if hold < MIN_HOLD_CANDLES:
+                    record_protection_observation(work, metrics, event_kind="SAMPLE")
                     continue
                 summary["mature"] += 1
 
                 cand = dict(core._metals_xau_live_stop_candidate(work, metrics) or {})
+                record_protection_observation(work, metrics, cand, event_kind="SAMPLE")
+                floor_r = (max(0.0, _f(core, metrics.get("mfe_r")) or 0.0) * 0.75
+                           if str(metrics.get("side") or work.get("side") or "long").lower() == "short" else None)
+                current_r = _f(core, metrics.get("current_r"))
+                if floor_r is not None and current_r is not None and current_r <= floor_r:
+                    record_protection_observation(work, metrics, cand, event_kind="THRESHOLD")
                 if not cand.get("eligible"):
                     summary["unchanged"] += 1
                     continue

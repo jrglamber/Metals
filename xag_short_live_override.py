@@ -681,6 +681,27 @@ def _manager_tick(core: Any, raw_signal_id: int) -> Dict[str, Any]:
         elif hold < MIN_HOLD:
             results.append({"link_id": link.get("id"), "decision": decision})
 
+        # Persist one read-only protection decision per signal review. This is
+        # an audit observation only; the existing MFE25 close/stop path below
+        # remains the sole owner of execution.
+        audit_floor = mfe_r * (1.0 - GIVEBACK_FRACTION) if hold >= MIN_HOLD and mfe_r > 0 else None
+        audit_eligible = bool(hold >= MIN_HOLD and mfe_r > 0 and current_r is not None)
+        audit_threshold = bool(audit_eligible and audit_floor is not None and current_r <= audit_floor)
+        _audit(
+            core, raw_signal_id, "protection_observation", "OBSERVED",
+            "xag_mfe25_hourly_manager_evaluation", int(link["id"]), str(link.get("broker_trade_id") or ""),
+            {
+                "audit_only": True, "policy": "MFE_GIVEBACK_25",
+                "policy_version": POLICY_VERSION,
+                "hold_candles": hold, "minimum_hold_candles": MIN_HOLD,
+                "current_r": current_r, "mfe_r": mfe_r, "mae_r": mae_r,
+                "mfe_floor_r": audit_floor, "eligible": audit_eligible,
+                "threshold_reached": audit_threshold, "decision": decision,
+                "reason": reason, "broker_stop_price": _num(core, link.get("current_stop_price")),
+                "broker_order_written_by_audit": False,
+            },
+        )
+
         with core.get_conn() as conn:
             fixed_price = _num(core, metrics.get("fixed_48h_price"))
             fixed_r = _num(core, metrics.get("fixed_48h_r"))
