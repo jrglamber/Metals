@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import threading
 import math
+import json
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
@@ -367,11 +368,18 @@ def install(core: Any, app: Any) -> Dict[str, Any]:
                     integrity("metrics_failed", link_id=link.get("id"), broker_trade_id=broker_id, reason=metrics.get("reason"))
                     continue
                 hold = int(_f(core, metrics.get("hold_candles")) or 0)
+                record_protection_observation(link, metrics, event_kind="SAMPLE")
                 if hold < MIN_HOLD_CANDLES:
                     continue
                 summary["mature"] += 1
 
                 cand = dict(core._metals_xau_live_stop_candidate(work, metrics) or {})
+                record_protection_observation(link, metrics, cand, event_kind="SAMPLE")
+                floor_r = (max(0.0, _f(core, metrics.get("mfe_r")) or 0.0) * 0.75
+                           if str(metrics.get("side") or work.get("side") or "long").lower() == "short" else None)
+                current_r = _f(core, metrics.get("current_r"))
+                if floor_r is not None and current_r is not None and current_r <= floor_r:
+                    record_protection_observation(link, metrics, cand, event_kind="THRESHOLD")
                 if not cand.get("eligible"):
                     summary["unchanged"] += 1
                     continue
