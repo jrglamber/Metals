@@ -127,6 +127,9 @@ def install(core: Any, app: Any) -> Dict[str, Any]:
     # Preserve favourable intrahour excursion for MFE25 between polling passes.
     mfe_cache: Dict[str, float] = {}
 
+    # Deduplicate sparse audit writes within this process by UTC-hour event key.
+    audit_seen = set()
+
     status: Dict[str, Any] = {
         "installed": True,
         "version": VERSION,
@@ -149,6 +152,24 @@ def install(core: Any, app: Any) -> Dict[str, Any]:
         "last_sync": None,
         "integrity_errors": 0,
     }
+
+    try:
+        with core.get_conn() as _audit_conn:
+            _audit_conn.execute("""CREATE TABLE IF NOT EXISTS metals_protection_observation_audit (
+                event_key TEXT PRIMARY KEY,
+                recorded_at_utc TEXT NOT NULL,
+                asset TEXT NOT NULL,
+                link_id TEXT,
+                broker_trade_id TEXT,
+                observation_hour_utc TEXT NOT NULL,
+                event_kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            )""")
+            _audit_conn.commit()
+        status["audit_table_ready"] = True
+    except Exception as _audit_init_exc:
+        status["audit_table_ready"] = False
+        status["last_audit_write_error"] = type(_audit_init_exc).__name__
 
     def integrity(message: str, **fields: Any) -> None:
         status["integrity_errors"] = int(status.get("integrity_errors") or 0) + 1
@@ -189,28 +210,18 @@ def install(core: Any, app: Any) -> Dict[str, Any]:
                 "current_stop_price": _f(core, link.get("current_stop_price")),
                 "execution_authority": False,
             }
+            event_key = f"XAU:{link_id}:{bucket}:{event_kind}"
+            if not status.get("audit_table_ready") or event_key in audit_seen:
+                return
             with core.get_conn() as conn:
-                conn.execute("""CREATE TABLE IF NOT EXISTS metals_protection_observation_audit (
-                    event_key TEXT PRIMARY KEY,
-                    recorded_at_utc TEXT NOT NULL,
-                    asset TEXT NOT NULL,
-                    link_id TEXT,
-                    broker_trade_id TEXT,
-                    observation_hour_utc TEXT NOT NULL,
-                    event_kind TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
-                )""")
-                event_key = f"XAU:{link_id}:{bucket}:{event_kind}"
                 conn.execute("""INSERT INTO metals_protection_observation_audit
                     (event_key,recorded_at_utc,asset,link_id,broker_trade_id,
                      observation_hour_utc,event_kind,payload_json)
-                    VALUES(?,?,?,?,?,?,?,?)
-                    ON CONFLICT(event_key) DO UPDATE SET
-                    recorded_at_utc=excluded.recorded_at_utc,
-                    payload_json=excluded.payload_json""",
+                    VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
                     (event_key, now, "XAU", link_id, broker_id, bucket,
                      event_kind, json.dumps(payload, default=str, separators=(",", ":"))))
                 conn.commit()
+            audit_seen.add(event_key)
         except Exception as exc:
             status["audit_write_errors"] = int(status.get("audit_write_errors") or 0) + 1
             status["last_audit_write_error"] = type(exc).__name__
@@ -368,8 +379,8 @@ def install(core: Any, app: Any) -> Dict[str, Any]:
                     integrity("metrics_failed", link_id=link.get("id"), broker_trade_id=broker_id, reason=metrics.get("reason"))
                     continue
                 hold = int(_f(core, metrics.get("hold_candles")) or 0)
-                record_protection_observation(link, metrics, event_kind="SAMPLE")
                 if hold < MIN_HOLD_CANDLES:
+                    record_protection_observation(link, metrics, event_kind="SAMPLE")
                     continue
                 summary["mature"] += 1
 
