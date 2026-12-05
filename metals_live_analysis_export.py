@@ -193,6 +193,88 @@ def _budget_blocks(core, lane):
     return out
 
 
+
+_PROTECTION_FIELDS = [
+    "recorded_at_utc", "asset", "source_table", "source_event_id",
+    "broker_trade_id", "link_id", "raw_signal_id", "event_kind",
+    "policy", "policy_version", "hold_candles", "minimum_hold_candles",
+    "current_r", "mfe_r", "mae_r", "mfe_floor_r", "eligible",
+    "threshold_reached", "decision", "reason", "candidate_stop_price",
+    "current_stop_price", "audit_only",
+]
+
+
+def _protection_observations(core):
+    """Export a sanitized, read-only timeline from persisted protection observations."""
+    out = []
+    coverage = []
+    sources = (
+        ("XAU", "metals_protection_observation_audit", "xau_sparse_hourly"),
+        ("XAG", "metals_xag_live_execution_audit", "xag_signal_review"),
+    )
+    for asset, table, source_kind in sources:
+        try:
+            with core.get_conn() as conn:
+                count_row = conn.execute("SELECT COUNT(*) AS n FROM " + table).fetchone()
+                count = int(dict(count_row).get("n") or 0) if count_row else 0
+                if count > _MAX_ROWS:
+                    raise ValueError("protection_audit_exceeds_safe_full_history_cap")
+                order = "recorded_at_utc ASC,event_key ASC" if asset == "XAU" else "id ASC"
+                raw_rows = [dict(row) for row in conn.execute(
+                    "SELECT * FROM " + table + " ORDER BY " + order
+                ).fetchall()]
+            matched = 0
+            for row in raw_rows:
+                if asset == "XAG" and str(row.get("action") or "") != "protection_observation":
+                    continue
+                try:
+                    payload = json.loads(row.get("payload_json" if asset == "XAU" else "raw_json") or "{}")
+                except (TypeError, ValueError):
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                event = {
+                    "recorded_at_utc": row.get("recorded_at_utc") or row.get("created_at_utc"),
+                    "asset": asset, "source_table": table,
+                    "source_event_id": row.get("event_key") or row.get("id"),
+                    "broker_trade_id": row.get("broker_trade_id"),
+                    "link_id": row.get("link_id"), "raw_signal_id": row.get("raw_signal_id"),
+                    "event_kind": row.get("event_kind") or row.get("action"),
+                }
+                for field in (
+                    "policy", "policy_version", "hold_candles", "minimum_hold_candles",
+                    "current_r", "mfe_r", "mae_r", "mfe_floor_r", "eligible",
+                    "threshold_reached", "decision", "reason", "candidate_stop_price",
+                    "current_stop_price",
+                ):
+                    event[field] = payload.get(field, row.get(field))
+                event["audit_only"] = True
+                out.append(event)
+                matched += 1
+            coverage.append({
+                "asset": asset, "source_table": table, "capture_style": source_kind,
+                "source_rows": count, "protection_observation_rows": matched,
+                "status": "AVAILABLE" if matched else "NO_OBSERVATION_ROWS_YET",
+                "execution_authority": False,
+            })
+        except Exception as exc:
+            coverage.append({
+                "asset": asset, "source_table": table, "capture_style": source_kind,
+                "source_rows": None, "protection_observation_rows": 0,
+                "status": "SOURCE_UNAVAILABLE", "reason_type": type(exc).__name__,
+                "execution_authority": False,
+            })
+    coverage.extend([
+        {"asset": "XAU/XAG", "protection": "MFE25", "status": "LIVE_POLICY_OBSERVATION_CAPTURE_ENABLED",
+         "interpretation": "New audit rows record eligibility, MFE/current R, floor and decision; historical backfill is unavailable."},
+        {"asset": "XAU/XAG", "protection": "EARLY_2R", "status": "NO_DEDICATED_LIVE_ACTIVATION_AUDIT",
+         "interpretation": "Absence of a row does not establish non-activation; keep challenger research-only."},
+        {"asset": "XAU/XAG", "protection": "GRADUATED_BASKET_DEFENCE", "status": "NO_DEDICATED_LIVE_ACTIVATION_AUDIT",
+         "interpretation": "Absence of a row does not establish non-activation; keep challenger research-only."},
+    ])
+    return out, coverage
+
+
 def build_bundle(core, xag_reader=None, now=None):
     now = now or datetime.now(timezone.utc)
     if xag_reader is None:
@@ -478,6 +560,28 @@ def build_bundle(core, xag_reader=None, now=None):
                 "execution_authority":False}
             zf.writestr("live-metals-contraction-entry-unavailable.json",
                 json.dumps(manifest["contraction_entry_research"]))
+        # Persisted live manager observations are exported as a sanitized
+        # research audit. Early 2R and graduated defence remain research-only
+        # unless their own explicit activation records exist.
+        try:
+            protection_rows, protection_coverage = _protection_observations(core)
+            _csv(zf, "live-metals-protection-observations.csv",
+                 protection_rows, _PROTECTION_FIELDS)
+            zf.writestr("live-metals-protection-coverage.json",
+                        json.dumps(protection_coverage, indent=2, default=str))
+            manifest["protection_observation_audit"] = {
+                "version": "metals_protection_observation_export_v1_2026_12_05",
+                "rows": len(protection_rows), "coverage": protection_coverage,
+                "execution_authority": False, "broker_order_writes": False,
+                "historical_backfill": False,
+            }
+        except Exception as exc:
+            manifest["protection_observation_audit"] = {
+                "status": "UNAVAILABLE", "reason_type": type(exc).__name__,
+                "execution_authority": False,
+            }
+            zf.writestr("live-metals-protection-audit-unavailable.json",
+                        json.dumps(manifest["protection_observation_audit"]))
         zf.writestr("manifest.json",json.dumps(manifest,indent=2,default=str))
         zf.writestr("README.txt",("LIVE Metals analysis, not practice/demo. UTC events bucketed into Europe/London dates.\n"
           "XAU source = broker-synced XAU transaction ledger since its accounting epoch; verify separately before treating as independently complete lifetime history.\n"
