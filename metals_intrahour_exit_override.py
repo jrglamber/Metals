@@ -128,7 +128,7 @@ def install(core: Any, app: Any) -> Dict[str, Any]:
     mfe_cache: Dict[str, float] = {}
 
     # Deduplicate sparse audit writes within this process by UTC-hour event key.
-    audit_seen = set()
+    audit_seen: Dict[str, str] = {}
 
     status: Dict[str, Any] = {
         "installed": True,
@@ -211,7 +211,8 @@ def install(core: Any, app: Any) -> Dict[str, Any]:
                 "execution_authority": False,
             }
             event_key = f"XAU:{link_id}:{bucket}:{event_kind}"
-            if not status.get("audit_table_ready") or event_key in audit_seen:
+            event_scope = f"XAU:{link_id}:{event_kind}"
+            if not status.get("audit_table_ready") or audit_seen.get(event_scope) == bucket:
                 return
             with core.get_conn() as conn:
                 conn.execute("""INSERT INTO metals_protection_observation_audit
@@ -221,7 +222,7 @@ def install(core: Any, app: Any) -> Dict[str, Any]:
                     (event_key, now, "XAU", link_id, broker_id, bucket,
                      event_kind, json.dumps(payload, default=str, separators=(",", ":"))))
                 conn.commit()
-            audit_seen.add(event_key)
+            audit_seen[event_scope] = bucket
         except Exception as exc:
             status["audit_write_errors"] = int(status.get("audit_write_errors") or 0) + 1
             status["last_audit_write_error"] = type(exc).__name__
