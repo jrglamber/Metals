@@ -380,17 +380,17 @@ def install(core: Any, app: Any) -> Dict[str, Any]:
                     continue
                 hold = int(_f(core, metrics.get("hold_candles")) or 0)
                 if hold < MIN_HOLD_CANDLES:
-                    record_protection_observation(link, metrics, event_kind="SAMPLE")
+                    record_protection_observation(work, metrics, event_kind="SAMPLE")
                     continue
                 summary["mature"] += 1
 
                 cand = dict(core._metals_xau_live_stop_candidate(work, metrics) or {})
-                record_protection_observation(link, metrics, cand, event_kind="SAMPLE")
+                record_protection_observation(work, metrics, cand, event_kind="SAMPLE")
                 floor_r = (max(0.0, _f(core, metrics.get("mfe_r")) or 0.0) * 0.75
                            if str(metrics.get("side") or work.get("side") or "long").lower() == "short" else None)
                 current_r = _f(core, metrics.get("current_r"))
                 if floor_r is not None and current_r is not None and current_r <= floor_r:
-                    record_protection_observation(link, metrics, cand, event_kind="THRESHOLD")
+                    record_protection_observation(work, metrics, cand, event_kind="THRESHOLD")
                 if not cand.get("eligible"):
                     summary["unchanged"] += 1
                     continue
