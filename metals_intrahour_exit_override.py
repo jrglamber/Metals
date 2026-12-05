@@ -155,6 +155,65 @@ def install(core: Any, app: Any) -> Dict[str, Any]:
         status["last_integrity_error"] = payload
         print(f"METALS_XAU_INTRAHOUR_INTEGRITY {payload}", flush=True)
 
+    def record_protection_observation(link: Dict[str, Any], metrics: Dict[str, Any],
+                                      candidate: Optional[Dict[str, Any]] = None,
+                                      event_kind: str = "SAMPLE") -> None:
+        """Persist sparse read-only MFE25/ATR2 observations; never writes broker orders."""
+        try:
+            broker_id = str(link.get("broker_trade_id") or "")
+            link_id = str(link.get("id") or "")
+            now = _utc_now()
+            bucket = now[:13]  # one retained sample per trade, event type and UTC hour
+            side = str(metrics.get("side") or link.get("side") or "long").lower()
+            hold = int(_f(core, metrics.get("hold_candles")) or 0)
+            current_r = _f(core, metrics.get("current_r"))
+            mfe_r = max(0.0, _f(core, metrics.get("mfe_r")) or 0.0)
+            mae_r = _f(core, metrics.get("mae_r"))
+            floor_r = mfe_r * 0.75 if side == "short" and hold >= MIN_HOLD_CANDLES and mfe_r > 0 else None
+            threshold = bool(floor_r is not None and current_r is not None and current_r <= floor_r)
+            cand = candidate if isinstance(candidate, dict) else {}
+            payload = {
+                "audit_only": True,
+                "policy": "MFE_GIVEBACK_25" if side == "short" else "ATR2_CHANDELIER",
+                "policy_version": VERSION,
+                "hold_candles": hold,
+                "minimum_hold_candles": MIN_HOLD_CANDLES,
+                "current_r": current_r, "mfe_r": mfe_r, "mae_r": mae_r,
+                "mfe_floor_r": floor_r,
+                "eligible": bool(hold >= MIN_HOLD_CANDLES and (mfe_r > 0 if side == "short" else True)),
+                "threshold_reached": threshold,
+                "candidate_eligible": cand.get("eligible"),
+                "candidate_reason": cand.get("reason"),
+                "candidate_stop_price": _f(core, cand.get("stop_price")),
+                "current_stop_price": _f(core, link.get("current_stop_price")),
+                "execution_authority": False,
+            }
+            with core.get_conn() as conn:
+                conn.execute("""CREATE TABLE IF NOT EXISTS metals_protection_observation_audit (
+                    event_key TEXT PRIMARY KEY,
+                    recorded_at_utc TEXT NOT NULL,
+                    asset TEXT NOT NULL,
+                    link_id TEXT,
+                    broker_trade_id TEXT,
+                    observation_hour_utc TEXT NOT NULL,
+                    event_kind TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                )""")
+                event_key = f"XAU:{link_id}:{bucket}:{event_kind}"
+                conn.execute("""INSERT INTO metals_protection_observation_audit
+                    (event_key,recorded_at_utc,asset,link_id,broker_trade_id,
+                     observation_hour_utc,event_kind,payload_json)
+                    VALUES(?,?,?,?,?,?,?,?)
+                    ON CONFLICT(event_key) DO UPDATE SET
+                    recorded_at_utc=excluded.recorded_at_utc,
+                    payload_json=excluded.payload_json""",
+                    (event_key, now, "XAU", link_id, broker_id, bucket,
+                     event_kind, json.dumps(payload, default=str, separators=(",", ":"))))
+                conn.commit()
+        except Exception as exc:
+            status["audit_write_errors"] = int(status.get("audit_write_errors") or 0) + 1
+            status["last_audit_write_error"] = type(exc).__name__
+
     def refresh_price() -> Dict[str, Any]:
         try:
             account = getattr(core, "METALS_XAU_LIVE_OANDA_ACCOUNT_ID", "")
