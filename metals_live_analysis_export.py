@@ -303,6 +303,7 @@ def _protection_observations(core, now=None):
                     ).fetchall()]
                     action_rows = count
                     stride = 1
+                    selected_count = len(raw_rows)
                 else:
                     # Keep every explicit decision/action outcome and add a
                     # deterministic ID-stride sample across the entire window.
