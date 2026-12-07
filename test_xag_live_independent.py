@@ -496,9 +496,16 @@ class XagManagerPostgresMaturityRegressionTests(unittest.TestCase):
         self.assertEqual(outcome["reviewed"], 1)
         self.assertEqual(outcome["results"][0]["decision"], "EXTEND")
         stop.assert_called_once()
-        self.assertEqual(len(reviewed_sql), 1)
-        self.assertIn("CAST(? AS DOUBLE PRECISION) IS NOT NULL", reviewed_sql[0][0])
-        self.assertEqual(reviewed_sql[0][1][-1], 1001)
+        # The manager writes one audit observation plus the checkpoint update.
+        # Assert the typed 48h checkpoint specifically; do not count the audit
+        # INSERT as another checkpoint write.
+        checkpoint_sql = [
+            (sql, params) for sql, params in reviewed_sql
+            if "fixed_48h_recorded_at_utc=CASE" in sql
+        ]
+        self.assertEqual(len(checkpoint_sql), 1)
+        self.assertIn("CAST(? AS DOUBLE PRECISION) IS NOT NULL", checkpoint_sql[0][0])
+        self.assertEqual(checkpoint_sql[0][1][-1], 1001)
 
 
 class LiveXagStopConfigurationTests(unittest.TestCase):
