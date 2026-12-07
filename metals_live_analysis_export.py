@@ -229,7 +229,7 @@ def _budget_blocks(core, lane):
 
 
 _PROTECTION_FIELDS = [
-    "recorded_at_utc", "asset", "source_table", "source_event_id",
+    "recorded_at_utc", "asset", "side", "source_table", "source_event_id",
     "broker_trade_id", "link_id", "raw_signal_id", "event_kind",
     "policy", "policy_version", "hold_candles", "minimum_hold_candles",
     "current_r", "mfe_r", "mae_r", "mfe_floor_r", "eligible",
@@ -244,18 +244,35 @@ _PROTECTION_HISTORY_DAYS = 40
 
 
 def _protection_observations(core, now=None):
-    """Export a bounded, sanitized, read-only protection-observation window.
+    """Export a sanitized protection audit window with systematic sampling.
 
-    The manager-review table grows once per live review and can exceed the
-    full-history safety cap. Keep the complete recent window needed for monthly
-    research and expose any row-cap truncation explicitly instead of marking
-    the entire source unavailable.
+    Large manager-review sources are sampled across the whole window rather
+    than exporting only the newest rows. Non-HOLD decisions and applied/error
+    stop or close outcomes are retained in addition to the systematic sample.
     """
     now = now or datetime.now(timezone.utc)
     cutoff = now.astimezone(timezone.utc) - timedelta(days=_PROTECTION_HISTORY_DAYS)
     cutoff_text = cutoff.isoformat()
     out = []
     coverage = []
+    link_maps = {}
+    for asset, link_table in (
+        ("XAU", "metals_xau_live_trade_links"),
+        ("XAG", "metals_xag_live_trade_links"),
+    ):
+        try:
+            links = _link_records(core, link_table, ["id", "broker_trade_id", "side", "current_stop_price", "stop_price"])
+        except Exception:
+            links = []
+        link_maps[asset] = {
+            str(row.get("id")): {
+                "broker_trade_id": row.get("broker_trade_id"),
+                "side": row.get("side"),
+                "current_stop_price": row.get("current_stop_price") or row.get("stop_price"),
+            }
+            for row in links if row.get("id") is not None
+        }
+
     sources = (
         ("XAU", "metals_protection_observation_audit", "xau_sparse_hourly", "recorded_at_utc"),
         ("XAU", "metals_xau_live_manager_reviews", "xau_live_manager_review", "created_at_utc"),
@@ -263,61 +280,148 @@ def _protection_observations(core, now=None):
     )
     for asset, table, source_kind, time_column in sources:
         try:
-            # Source table and column names are fixed above, never caller input.
             with core.get_conn() as conn:
                 count_row = conn.execute(
                     "SELECT COUNT(*) AS n FROM " + table + " WHERE " + time_column + " >= ?",
                     (cutoff_text,),
                 ).fetchone()
                 count = int(dict(count_row).get("n") or 0) if count_row else 0
+
                 if table == "metals_protection_observation_audit":
-                    order = "recorded_at_utc DESC,event_key DESC"
+                    order = "recorded_at_utc ASC,event_key ASC"
+                    raw_rows = [dict(row) for row in conn.execute(
+                        "SELECT * FROM " + table + " WHERE " + time_column + " >= ? ORDER BY " + order,
+                        (cutoff_text,),
+                    ).fetchall()]
+                    action_rows = 0
+                    stride = 1
+                elif count <= _MAX_ROWS:
+                    order = "created_at_utc ASC,id ASC"
+                    raw_rows = [dict(row) for row in conn.execute(
+                        "SELECT * FROM " + table + " WHERE " + time_column + " >= ? ORDER BY " + order,
+                        (cutoff_text,),
+                    ).fetchall()]
+                    action_rows = count
+                    stride = 1
+                    selected_count = len(raw_rows)
                 else:
-                    order = "created_at_utc DESC,id DESC"
-                raw_rows = [dict(row) for row in conn.execute(
-                    "SELECT * FROM " + table + " WHERE " + time_column + " >= ? ORDER BY " + order + " LIMIT ?",
-                    (cutoff_text, _MAX_ROWS),
-                ).fetchall()]
+                    # Keep every explicit decision/action outcome and add a
+                    # deterministic ID-stride sample across the entire window.
+                    action_predicate = (
+                        "(COALESCE(decision,'') NOT IN ('','HOLD_MIN_48') "
+                        "OR (COALESCE(stop_update_status,'') NOT IN ('','NO_UPDATE') "
+                        "AND COALESCE(stop_update_status,'') NOT LIKE 'SUPPRESSED_%') "
+                        "OR (COALESCE(close_queue_status,'') NOT IN ('','NO_UPDATE') "
+                        "AND COALESCE(close_queue_status,'') NOT LIKE 'SUPPRESSED_%'))"
+                    )
+                    action_count_row = conn.execute(
+                        "SELECT COUNT(*) AS n FROM " + table + " WHERE " + time_column +
+                        " >= ? AND " + action_predicate, (cutoff_text,),
+                    ).fetchone()
+                    action_rows = int(dict(action_count_row).get("n") or 0) if action_count_row else 0
+                    sample_slots = max(1, _MAX_ROWS - min(action_rows, _MAX_ROWS))
+                    stride = max(1, int(math.ceil(count / sample_slots)))
+                    selected_where = "(id % ? = 0 OR " + action_predicate + ")"
+                    selected_count_row = conn.execute(
+                        "SELECT COUNT(*) AS n FROM " + table + " WHERE " + time_column +
+                        " >= ? AND " + selected_where,
+                        (cutoff_text, stride),
+                    ).fetchone()
+                    selected_count = int(dict(selected_count_row).get("n") or 0) if selected_count_row else 0
+                    raw_rows = [dict(row) for row in conn.execute(
+                        "SELECT * FROM " + table + " WHERE " + time_column +
+                        " >= ? AND " + selected_where +
+                        " ORDER BY created_at_utc ASC,id ASC LIMIT ?",
+                        (cutoff_text, stride, _MAX_ROWS),
+                    ).fetchall()]
+
             truncated = count > len(raw_rows)
-            raw_rows.reverse()
+            critical_rows_preserved = (table != "metals_xau_live_manager_reviews" or
+                                      (action_rows <= _MAX_ROWS and selected_count <= _MAX_ROWS))
             matched = 0
             for row in raw_rows:
                 if table == "metals_xag_live_execution_audit" and str(row.get("action") or "") != "protection_observation":
                     continue
+                payload_key = "payload_json" if table == "metals_protection_observation_audit" else "raw_json"
                 try:
-                    payload_key = "payload_json" if table == "metals_protection_observation_audit" else "raw_json"
                     payload = json.loads(row.get(payload_key) or "{}")
                 except (TypeError, ValueError):
                     payload = {}
                 if not isinstance(payload, dict):
                     payload = {}
+                metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
+                decision_data = payload.get("decision") if isinstance(payload.get("decision"), dict) else {}
+                stop_data = payload.get("stop") if isinstance(payload.get("stop"), dict) else {}
+                link = link_maps.get(asset, {}).get(str(row.get("link_id")), {})
+                decision = decision_data.get("decision") or row.get("decision") or row.get("action")
+                reason = decision_data.get("reason") or row.get("reason")
+                hold = row.get("hold_candles")
+                if hold is None:
+                    hold = metrics.get("hold_candles")
+                policy = (row.get("policy") or metrics.get("active_exit_policy")
+                          or decision_data.get("active_exit_policy"))
+                minimum_hold = row.get("minimum_hold_candles") or metrics.get("minimum_hold_candles")
+                if minimum_hold is None and policy:
+                    minimum_hold = 48
+                explicit_eligible = payload.get("eligible", decision_data.get("eligible"))
+                if explicit_eligible is None and hold is not None and minimum_hold is not None:
+                    try:
+                        explicit_eligible = int(hold) >= int(minimum_hold)
+                    except (TypeError, ValueError):
+                        explicit_eligible = None
+                threshold_reached = payload.get("threshold_reached", decision_data.get("threshold_reached"))
+                if threshold_reached is None and "mfe25" in str(reason).lower() and "floor reached" in str(reason).lower():
+                    threshold_reached = True
+
                 event = {
                     "recorded_at_utc": row.get("recorded_at_utc") or row.get("created_at_utc"),
-                    "asset": asset, "source_table": table,
+                    "asset": asset,
+                    "side": row.get("side") or link.get("side"),
+                    "source_table": table,
                     "source_event_id": row.get("event_key") or row.get("id"),
-                    "broker_trade_id": row.get("broker_trade_id"),
+                    "broker_trade_id": row.get("broker_trade_id") or link.get("broker_trade_id"),
                     "link_id": row.get("link_id"), "raw_signal_id": row.get("raw_signal_id"),
-                    "event_kind": row.get("event_kind") or row.get("action") or row.get("decision") or row.get("stop_update_status"),
+                    "event_kind": row.get("event_kind") or row.get("action") or decision or row.get("stop_update_status"),
+                    "policy": policy,
+                    "policy_version": row.get("policy_version") or metrics.get("active_exit_policy_version"),
+                    "hold_candles": hold,
+                    "minimum_hold_candles": minimum_hold,
+                    "current_r": row.get("current_r") if row.get("current_r") is not None else metrics.get("current_r"),
+                    "mfe_r": row.get("mfe_r") if row.get("mfe_r") is not None else metrics.get("mfe_r"),
+                    "mae_r": row.get("mae_r") if row.get("mae_r") is not None else metrics.get("mae_r"),
+                    "mfe_floor_r": row.get("mfe_floor_r") if row.get("mfe_floor_r") is not None else decision_data.get("mfe_floor_r", metrics.get("mfe_floor_r")),
+                    "eligible": explicit_eligible,
+                    "threshold_reached": threshold_reached,
+                    "candidate_eligible": payload.get("candidate_eligible", decision_data.get("candidate_eligible")),
+                    "candidate_reason": payload.get("candidate_reason", decision_data.get("candidate_reason")),
+                    "decision": decision,
+                    "reason": reason,
+                    "candidate_stop_price": stop_data.get("stop_price") or stop_data.get("candidate_stop_price") or row.get("proposed_stop_price"),
+                    "current_stop_price": stop_data.get("current_stop_price") or metrics.get("current_stop_price") or link.get("current_stop_price"),
+                    "current_price": row.get("current_price") if row.get("current_price") is not None else metrics.get("current_price"),
+                    "high_water_r": row.get("high_water_r") if row.get("high_water_r") is not None else metrics.get("high_water_r"),
+                    "giveback_pct": row.get("giveback_pct") if row.get("giveback_pct") is not None else metrics.get("giveback_pct"),
+                    "stop_update_status": stop_data.get("status") or row.get("stop_update_status"),
+                    "close_queue_status": row.get("close_queue_status"),
+                    "fixed_48h_r": row.get("fixed_48h_r") if row.get("fixed_48h_r") is not None else metrics.get("fixed_48h_r"),
+                    "audit_only": True,
                 }
-                for field in (
-                    "policy", "policy_version", "hold_candles", "minimum_hold_candles",
-                    "current_r", "mfe_r", "mae_r", "mfe_floor_r", "eligible",
-                    "threshold_reached", "decision", "reason", "candidate_stop_price",
-                    "current_stop_price", "current_price", "high_water_r", "giveback_pct",
-                    "stop_update_status", "close_queue_status", "fixed_48h_r",
-                ):
-                    event[field] = payload.get(field, row.get(field))
-                event["audit_only"] = True
                 out.append(event)
                 matched += 1
+
+            sampling_method = "systematic_id_stride_plus_all_action_rows" if stride > 1 else "complete_window"
             coverage.append({
                 "asset": asset, "source_table": table, "capture_style": source_kind,
-                "history_start_utc": cutoff_text,
-                "history_days": _PROTECTION_HISTORY_DAYS,
+                "history_start_utc": cutoff_text, "history_days": _PROTECTION_HISTORY_DAYS,
                 "source_rows": count, "exported_source_rows": len(raw_rows),
+                "action_rows_in_window": action_rows,
                 "protection_observation_rows": matched,
-                "status": ("PARTIAL_ROW_CAP" if truncated else
+                "sampling_method": sampling_method, "sampling_stride": stride,
+                "status": ("SAMPLED_WINDOW" if truncated and critical_rows_preserved else
+                           "PARTIAL_ACTION_ROW_CAP" if truncated else
                            "AVAILABLE" if matched else "NO_OBSERVATION_ROWS_YET"),
+                "critical_rows_preserved": critical_rows_preserved,
+                "selected_source_rows": selected_count if table == "metals_xau_live_manager_reviews" and count > _MAX_ROWS else len(raw_rows),
                 "truncated": truncated, "row_limit": _MAX_ROWS,
                 "execution_authority": False,
             })
@@ -328,8 +432,7 @@ def _protection_observations(core, now=None):
                 "source_rows": None, "exported_source_rows": 0,
                 "protection_observation_rows": 0,
                 "status": "SOURCE_UNAVAILABLE", "reason_type": type(exc).__name__,
-                "reason": str(exc)[:240],
-                "execution_authority": False,
+                "reason": str(exc)[:240], "execution_authority": False,
             })
     coverage.extend([
         {"asset": "XAU/XAG", "protection": "MFE25", "status": "LIVE_POLICY_OBSERVATION_CAPTURE_ENABLED",
