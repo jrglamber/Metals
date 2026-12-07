@@ -317,10 +317,15 @@ def _protection_observations(core, now=None):
                         " >= ? AND " + action_predicate, (cutoff_text,),
                     ).fetchone()
                     action_rows = int(dict(action_count_row).get("n") or 0) if action_count_row else 0
-                    stride = max(1, int(math.ceil(count / _MAX_ROWS)))
-                    selected_where = (
-                        "(id % ? = 0 OR " + action_predicate + ")"
-                    )
+                    sample_slots = max(1, _MAX_ROWS - min(action_rows, _MAX_ROWS))
+                    stride = max(1, int(math.ceil(count / sample_slots)))
+                    selected_where = "(id % ? = 0 OR " + action_predicate + ")"
+                    selected_count_row = conn.execute(
+                        "SELECT COUNT(*) AS n FROM " + table + " WHERE " + time_column +
+                        " >= ? AND " + selected_where,
+                        (cutoff_text, stride),
+                    ).fetchone()
+                    selected_count = int(dict(selected_count_row).get("n") or 0) if selected_count_row else 0
                     raw_rows = [dict(row) for row in conn.execute(
                         "SELECT * FROM " + table + " WHERE " + time_column +
                         " >= ? AND " + selected_where +
@@ -329,6 +334,7 @@ def _protection_observations(core, now=None):
                     ).fetchall()]
 
             truncated = count > len(raw_rows)
+            critical_rows_preserved = (table != "metals_xau_live_manager_reviews" or action_rows <= len(raw_rows))
             matched = 0
             for row in raw_rows:
                 if table == "metals_xag_live_execution_audit" and str(row.get("action") or "") != "protection_observation":
@@ -408,9 +414,11 @@ def _protection_observations(core, now=None):
                 "action_rows_in_window": action_rows,
                 "protection_observation_rows": matched,
                 "sampling_method": sampling_method, "sampling_stride": stride,
-                "status": ("SAMPLED_WINDOW" if truncated and len(raw_rows) >= action_rows else
-                           "PARTIAL_ROW_CAP" if truncated else
+                "status": ("SAMPLED_WINDOW" if truncated and critical_rows_preserved else
+                           "PARTIAL_ACTION_ROW_CAP" if truncated else
                            "AVAILABLE" if matched else "NO_OBSERVATION_ROWS_YET"),
+                "critical_rows_preserved": critical_rows_preserved,
+                "selected_source_rows": selected_count if table == "metals_xau_live_manager_reviews" and count > _MAX_ROWS else len(raw_rows),
                 "truncated": truncated, "row_limit": _MAX_ROWS,
                 "execution_authority": False,
             })
