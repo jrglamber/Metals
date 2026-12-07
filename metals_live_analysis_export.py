@@ -261,13 +261,14 @@ def _protection_observations(core, now=None):
         ("XAG", "metals_xag_live_trade_links"),
     ):
         try:
-            links = _link_records(core, link_table, ["id", "broker_trade_id", "side"])
+            links = _link_records(core, link_table, ["id", "broker_trade_id", "side", "current_stop_price", "stop_price"])
         except Exception:
             links = []
         link_maps[asset] = {
             str(row.get("id")): {
                 "broker_trade_id": row.get("broker_trade_id"),
                 "side": row.get("side"),
+                "current_stop_price": row.get("current_stop_price") or row.get("stop_price"),
             }
             for row in links if row.get("id") is not None
         }
@@ -334,7 +335,8 @@ def _protection_observations(core, now=None):
                     ).fetchall()]
 
             truncated = count > len(raw_rows)
-            critical_rows_preserved = (table != "metals_xau_live_manager_reviews" or action_rows <= len(raw_rows))
+            critical_rows_preserved = (table != "metals_xau_live_manager_reviews" or
+                                      (action_rows <= _MAX_ROWS and selected_count <= _MAX_ROWS))
             matched = 0
             for row in raw_rows:
                 if table == "metals_xag_live_execution_audit" and str(row.get("action") or "") != "protection_observation":
@@ -394,7 +396,7 @@ def _protection_observations(core, now=None):
                     "decision": decision,
                     "reason": reason,
                     "candidate_stop_price": stop_data.get("stop_price") or stop_data.get("candidate_stop_price") or row.get("proposed_stop_price"),
-                    "current_stop_price": stop_data.get("current_stop_price") or metrics.get("current_stop_price"),
+                    "current_stop_price": stop_data.get("current_stop_price") or metrics.get("current_stop_price") or link.get("current_stop_price"),
                     "current_price": row.get("current_price") if row.get("current_price") is not None else metrics.get("current_price"),
                     "high_water_r": row.get("high_water_r") if row.get("high_water_r") is not None else metrics.get("high_water_r"),
                     "giveback_pct": row.get("giveback_pct") if row.get("giveback_pct") is not None else metrics.get("giveback_pct"),
