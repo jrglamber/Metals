@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi.responses import Response
 
-VERSION = "metals_live_analysis_zip_v1_2026_11_18"
+VERSION = "metals_live_analysis_zip_v2_2026_12_07"
 SCOPE = "LIVE_XAU_LONG_SHORT_PLUS_LIVE_XAG_SHORT"
 _LONDON = ZoneInfo("Europe/London")
 _MAX_ROWS = 100000
@@ -199,8 +199,10 @@ _PROTECTION_FIELDS = [
     "broker_trade_id", "link_id", "raw_signal_id", "event_kind",
     "policy", "policy_version", "hold_candles", "minimum_hold_candles",
     "current_r", "mfe_r", "mae_r", "mfe_floor_r", "eligible",
-    "threshold_reached", "decision", "reason", "candidate_stop_price",
-    "current_stop_price", "audit_only",
+    "threshold_reached", "candidate_eligible", "candidate_reason", "decision", "reason",
+    "candidate_stop_price",
+    "current_stop_price", "current_price", "high_water_r", "giveback_pct",
+    "stop_update_status", "close_queue_status", "fixed_48h_r", "audit_only",
 ]
 
 
@@ -210,6 +212,7 @@ def _protection_observations(core):
     coverage = []
     sources = (
         ("XAU", "metals_protection_observation_audit", "xau_sparse_hourly"),
+        ("XAU", "metals_xau_live_manager_reviews", "xau_live_manager_review"),
         ("XAG", "metals_xag_live_execution_audit", "xag_signal_review"),
     )
     for asset, table, source_kind in sources:
@@ -219,16 +222,17 @@ def _protection_observations(core):
                 count = int(dict(count_row).get("n") or 0) if count_row else 0
                 if count > _MAX_ROWS:
                     raise ValueError("protection_audit_exceeds_safe_full_history_cap")
-                order = "recorded_at_utc ASC,event_key ASC" if asset == "XAU" else "id ASC"
+                order = "recorded_at_utc ASC,event_key ASC" if table == "metals_protection_observation_audit" else "id ASC"
                 raw_rows = [dict(row) for row in conn.execute(
                     "SELECT * FROM " + table + " ORDER BY " + order
                 ).fetchall()]
             matched = 0
             for row in raw_rows:
-                if asset == "XAG" and str(row.get("action") or "") != "protection_observation":
+                if table == "metals_xag_live_execution_audit" and str(row.get("action") or "") != "protection_observation":
                     continue
                 try:
-                    payload = json.loads(row.get("payload_json" if asset == "XAU" else "raw_json") or "{}")
+                    payload_key = "payload_json" if table == "metals_protection_observation_audit" else "raw_json"
+                    payload = json.loads(row.get(payload_key) or "{}")
                 except (TypeError, ValueError):
                     payload = {}
                 if not isinstance(payload, dict):
@@ -239,13 +243,14 @@ def _protection_observations(core):
                     "source_event_id": row.get("event_key") or row.get("id"),
                     "broker_trade_id": row.get("broker_trade_id"),
                     "link_id": row.get("link_id"), "raw_signal_id": row.get("raw_signal_id"),
-                    "event_kind": row.get("event_kind") or row.get("action"),
+                    "event_kind": row.get("event_kind") or row.get("action") or row.get("decision") or row.get("stop_update_status"),
                 }
                 for field in (
                     "policy", "policy_version", "hold_candles", "minimum_hold_candles",
                     "current_r", "mfe_r", "mae_r", "mfe_floor_r", "eligible",
                     "threshold_reached", "decision", "reason", "candidate_stop_price",
-                    "current_stop_price",
+                    "current_stop_price", "current_price", "high_water_r", "giveback_pct",
+                    "stop_update_status", "close_queue_status", "fixed_48h_r",
                 ):
                     event[field] = payload.get(field, row.get(field))
                 event["audit_only"] = True
@@ -268,9 +273,9 @@ def _protection_observations(core):
         {"asset": "XAU/XAG", "protection": "MFE25", "status": "LIVE_POLICY_OBSERVATION_CAPTURE_ENABLED",
          "interpretation": "New audit rows record eligibility, MFE/current R, floor and decision; historical backfill is unavailable."},
         {"asset": "XAU/XAG", "protection": "EARLY_2R", "status": "NO_DEDICATED_LIVE_ACTIVATION_AUDIT",
-         "interpretation": "Absence of a row does not establish non-activation; keep challenger research-only."},
+         "interpretation": "Manager reviews expose per-trade MFE/current R and stop/close outcomes, but not the early-2R threshold evaluation; absence is not evidence of non-activation. Keep challenger research-only."},
         {"asset": "XAU/XAG", "protection": "GRADUATED_BASKET_DEFENCE", "status": "NO_DEDICATED_LIVE_ACTIVATION_AUDIT",
-         "interpretation": "Absence of a row does not establish non-activation; keep challenger research-only."},
+         "interpretation": "No basket-level arming, trigger, stop, or effectiveness event is persisted; absence is not evidence of non-activation. Keep challenger research-only."},
     ])
     return out, coverage
 
@@ -570,7 +575,7 @@ def build_bundle(core, xag_reader=None, now=None):
             zf.writestr("live-metals-protection-coverage.json",
                         json.dumps(protection_coverage, indent=2, default=str))
             manifest["protection_observation_audit"] = {
-                "version": "metals_protection_observation_export_v1_2026_12_05",
+                "version": "metals_protection_observation_export_v2_2026_12_07",
                 "rows": len(protection_rows), "coverage": protection_coverage,
                 "execution_authority": False, "broker_order_writes": False,
                 "historical_backfill": False,

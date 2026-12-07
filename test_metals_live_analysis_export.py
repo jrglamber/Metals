@@ -178,4 +178,28 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(self.csv(name)[0]["opened_at_utc"], expected)
 
 
+    def test_protection_export_includes_live_xau_manager_review_outcomes(self):
+        with self.core.get_conn() as conn:
+            conn.execute("""CREATE TABLE metals_xau_live_manager_reviews (
+                id INTEGER PRIMARY KEY, created_at_utc TEXT, link_id INTEGER,
+                raw_signal_id INTEGER, current_price REAL, current_r REAL,
+                mfe_r REAL, mae_r REAL, high_water_r REAL, giveback_pct REAL,
+                decision TEXT, reason TEXT, proposed_stop_price REAL,
+                stop_update_status TEXT, close_queue_status TEXT,
+                fixed_48h_r REAL, raw_json TEXT
+            )""")
+            conn.execute("""INSERT INTO metals_xau_live_manager_reviews VALUES
+                (1,'2026-11-18T14:00:00Z',7,42,2000,1.1,2.0,-0.2,2.0,0.25,
+                 'EXTEND','MFE25 floor not crossed',1990,'UPDATED','NONE',1.0,'{}')""")
+        rows, coverage = export._protection_observations(self.core)
+        review = next(r for r in rows if r["source_table"] == "metals_xau_live_manager_reviews")
+        self.assertEqual(review["mfe_r"], 2.0)
+        self.assertEqual(review["stop_update_status"], "UPDATED")
+        self.assertEqual(review["close_queue_status"], "NONE")
+        early = next(r for r in coverage if r.get("protection") == "EARLY_2R")
+        graduated = next(r for r in coverage if r.get("protection") == "GRADUATED_BASKET_DEFENCE")
+        self.assertEqual(early["status"], "NO_DEDICATED_LIVE_ACTIVATION_AUDIT")
+        self.assertEqual(graduated["status"], "NO_DEDICATED_LIVE_ACTIVATION_AUDIT")
+
+
 if __name__ == '__main__': unittest.main()

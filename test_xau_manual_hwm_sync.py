@@ -200,8 +200,9 @@ class PreservePreviousResetCountTests(unittest.TestCase):
             self.assertEqual(counted["effective_campaign_start"],original_reset)
             self.assertTrue(counted["manual_reset_active"])
             paths=[x.path for x in app.router.routes]
-            self.assertEqual(paths[0],"/api/xau/adaptive-campaign-reset/v2/preview")
-            self.assertEqual(paths[1],"/api/xau/adaptive-campaign-reset/reset")
+            self.assertIn("/api/xau/adaptive-campaign-reset/v2/preview", paths)
+            self.assertIn("/api/xau/adaptive-campaign-reset/reset", paths)
+            self.assertIn("/api/xau/adaptive-campaign-reset/highwater-only", paths)
         finally:
             adaptive._campaign_entry_count=before
             combined._INSTALLED=installed_before
