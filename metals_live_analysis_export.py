@@ -48,6 +48,26 @@ def _cash(r):
     return round(float(r), 6)
 
 
+def _xau_trade_ids(value):
+    """Return broker trade IDs from an OANDA transaction fragment."""
+    out = set()
+
+    def walk(item):
+        if isinstance(item, dict):
+            for key, child in item.items():
+                if str(key).lower() in {"tradeid", "trade_id"}:
+                    if child is not None and str(child).strip():
+                        out.add(str(child).strip())
+                else:
+                    walk(child)
+        elif isinstance(item, list):
+            for child in item:
+                walk(child)
+
+    walk(value)
+    return out
+
+
 def _csv(zf, name, rows, fields):
     out = io.StringIO()
     writer = csv.DictWriter(out, fieldnames=fields, extrasaction="ignore")
@@ -71,11 +91,19 @@ def _month(d):
 
 
 def _periods(xau, xag, xag_ok, fn):
-    buckets = defaultdict(lambda: {"xau": 0.0, "xag": 0.0, "xau_events": 0, "xag_events": 0})
+    buckets = defaultdict(lambda: {
+        "xau": 0.0, "xau_long": 0.0, "xau_short": 0.0, "xau_unattributed": 0.0,
+        "xau_events": 0, "xau_long_events": 0, "xau_short_events": 0,
+        "xau_unattributed_events": 0, "xag": 0.0, "xag_events": 0,
+    })
     for row in xau:
         p = fn(_dt(row["transaction_time_utc"]))
         buckets[p]["xau"] += row["net_realized_gbp"]
         buckets[p]["xau_events"] += 1
+        side = str(row.get("side_attribution") or "").upper()
+        key = "xau_long" if side == "LONG" else "xau_short" if side == "SHORT" else "xau_unattributed"
+        buckets[p][key] += row["net_realized_gbp"]
+        buckets[p][key + "_events"] += 1
     if xag_ok:
         for row in xag:
             p = fn(_dt(row["transaction_time_utc"]))
@@ -86,9 +114,15 @@ def _periods(xau, xag, xag_ok, fn):
         result.append({
             "period_london": period,
             "xau_long_short_net_gbp": _cash(v["xau"]),
+            "xau_long_net_gbp": _cash(v["xau_long"]),
+            "xau_short_net_gbp": _cash(v["xau_short"]),
+            "xau_unattributed_net_gbp": _cash(v["xau_unattributed"]),
             "xag_short_net_gbp": _cash(v["xag"]) if xag_ok else None,
             "combined_live_net_gbp": _cash(v["xau"] + v["xag"]) if xag_ok else None,
             "xau_cash_events": v["xau_events"],
+            "xau_long_cash_events": v["xau_long_events"],
+            "xau_short_cash_events": v["xau_short_events"],
+            "xau_unattributed_cash_events": v["xau_unattributed_events"],
             "xag_cash_events": v["xag_events"] if xag_ok else None,
             "status": "XAU_EPOCH_PLUS_XAG_BROKER_AUDITED" if xag_ok else "INCOMPLETE_XAG_NOT_VERIFIED",
         })
@@ -316,10 +350,20 @@ def build_bundle(core, xag_reader=None, now=None):
 
     xau = []
     invalid_xau = []
+    try:
+        xau_link_rows = _link_records(
+            core, "metals_xau_live_trade_links", ["broker_trade_id", "side"])
+    except Exception:
+        xau_link_rows = []
+    xau_side_by_trade_id = {
+        str(row.get("broker_trade_id")): str(row.get("side") or "").upper()
+        for row in xau_link_rows
+        if row.get("broker_trade_id") and str(row.get("side") or "").upper() in {"LONG", "SHORT"}
+    }
     with core.get_conn() as conn:
         source_rows = _limited_rows(
             conn, "metals_xau_live_broker_transactions",
-            "transaction_id,transaction_time,transaction_type,instrument,pl_gbp,financing_gbp,net_realized_gbp,synced_at_utc",
+            "transaction_id,transaction_time,transaction_type,instrument,pl_gbp,financing_gbp,net_realized_gbp,synced_at_utc,raw_json",
             "transaction_time ASC,transaction_id ASC",
         )
         try:
@@ -344,11 +388,27 @@ def build_bundle(core, xag_reader=None, now=None):
                 or abs(pl + fin - net) > 0.02 or str(r.get("instrument")) != "XAU_USD"):
             invalid_xau.append(str(r.get("transaction_id")))
             continue
+        try:
+            raw_transaction = json.loads(r.get("raw_json") or "{}")
+        except (TypeError, ValueError):
+            raw_transaction = {}
+        linked_trade_ids = sorted(
+            trade_id for trade_id in _xau_trade_ids(raw_transaction)
+            if trade_id in xau_side_by_trade_id
+        )
+        attributed_sides = {xau_side_by_trade_id[trade_id] for trade_id in linked_trade_ids}
+        side_attribution = (
+            next(iter(attributed_sides)) if len(attributed_sides) == 1
+            else "MIXED" if len(attributed_sides) > 1
+            else "UNATTRIBUTED"
+        )
         xau.append({
             "transaction_id": r.get("transaction_id"),
             "transaction_time_utc": d.isoformat(), "transaction_type": r.get("transaction_type"),
             "instrument": "XAU_USD", "pl_gbp": _cash(pl),
             "financing_gbp": _cash(fin), "net_realized_gbp": _cash(net),
+            "side_attribution": side_attribution,
+            "linked_trade_ids": ";".join(linked_trade_ids),
             "synced_at_utc": r.get("synced_at_utc"), "source": "LIVE_XAU_BROKER_SYNC_LEDGER",
         })
 
@@ -407,7 +467,19 @@ def build_bundle(core, xag_reader=None, now=None):
                 "invalid_transaction_ids": invalid_xau[:25], "accounting_epoch_valid": xau_good,
                 "all_time_since_epoch_gbp": net_xau,
                 "historical_broker_backfill_before_epoch_verified": False,
-                "per_side_long_vs_short_cash_attribution_verified": False},
+                "direction_attribution": {
+                    "status": ("COMPLETE" if xau and all(
+                        row["side_attribution"] in {"LONG", "SHORT"} for row in xau
+                    ) else "PARTIAL_OR_UNAVAILABLE"),
+                    "trade_link_count": len(xau_link_rows),
+                    "attributed_event_count": sum(
+                        row["side_attribution"] in {"LONG", "SHORT"} for row in xau
+                    ),
+                    "unattributed_or_mixed_event_count": sum(
+                        row["side_attribution"] not in {"LONG", "SHORT"} for row in xau
+                    ),
+                    "note": "Direction is joined from broker trade IDs embedded in broker transaction payloads to owned XAU live trade links; raw broker payloads are never exported."
+                }},
         "xag": {"scope": "LIVE_XAG_SHORT_ONLY", "source": "OANDA broker audited cash events",
                 "verified": xag_good, "audit_time_utc": (xag_proof or {}).get("time_utc"),
                 "event_count": len(xag), "net_all_time_gbp": net_xag, "error": xag_error},
@@ -423,10 +495,10 @@ def build_bundle(core, xag_reader=None, now=None):
     zip_mem = io.BytesIO()
     with zipfile.ZipFile(zip_mem, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         _csv(zf,"live-xau-broker-cash-events.csv",xau,
-             ["transaction_id","transaction_time_utc","transaction_type","instrument","pl_gbp","financing_gbp","net_realized_gbp","synced_at_utc","source"])
+             ["transaction_id","transaction_time_utc","transaction_type","instrument","pl_gbp","financing_gbp","net_realized_gbp","side_attribution","linked_trade_ids","synced_at_utc","source"])
         _csv(zf,"live-xag-short-broker-cash-events.csv",xag,
              ["event_number","transaction_time_utc","transaction_type","instrument","net_realized_gbp","source"])
-        period_fields=["period_london","xau_long_short_net_gbp","xag_short_net_gbp","combined_live_net_gbp","xau_cash_events","xag_cash_events","status"]
+        period_fields=["period_london","xau_long_short_net_gbp","xau_long_net_gbp","xau_short_net_gbp","xau_unattributed_net_gbp","xag_short_net_gbp","combined_live_net_gbp","xau_cash_events","xau_long_cash_events","xau_short_cash_events","xau_unattributed_cash_events","xag_cash_events","status"]
         _csv(zf,"live-metals-weekly-realised-gbp.csv",week_rows,period_fields)
         _csv(zf,"live-metals-monthly-realised-gbp.csv",month_rows,period_fields)
         _csv(zf,"live-metals-daily-realised-gbp.csv",day_rows,period_fields)
