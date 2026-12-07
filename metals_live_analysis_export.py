@@ -199,7 +199,8 @@ _PROTECTION_FIELDS = [
     "broker_trade_id", "link_id", "raw_signal_id", "event_kind",
     "policy", "policy_version", "hold_candles", "minimum_hold_candles",
     "current_r", "mfe_r", "mae_r", "mfe_floor_r", "eligible",
-    "threshold_reached", "decision", "reason", "candidate_stop_price",
+    "threshold_reached", "candidate_eligible", "candidate_reason", "decision", "reason",
+    "candidate_stop_price",
     "current_stop_price", "current_price", "high_water_r", "giveback_pct",
     "stop_update_status", "close_queue_status", "fixed_48h_r", "audit_only",
 ]
