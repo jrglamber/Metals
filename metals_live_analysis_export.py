@@ -361,11 +361,23 @@ def build_bundle(core, xag_reader=None, now=None):
         if row.get("broker_trade_id") and str(row.get("side") or "").upper() in {"LONG", "SHORT"}
     }
     with core.get_conn() as conn:
-        source_rows = _limited_rows(
-            conn, "metals_xau_live_broker_transactions",
-            "transaction_id,transaction_time,transaction_type,instrument,pl_gbp,financing_gbp,net_realized_gbp,synced_at_utc,raw_json",
-            "transaction_time ASC,transaction_id ASC",
-        )
+        try:
+            source_rows = _limited_rows(
+                conn, "metals_xau_live_broker_transactions",
+                "transaction_id,transaction_time,transaction_type,instrument,pl_gbp,financing_gbp,net_realized_gbp,synced_at_utc,raw_json",
+                "transaction_time ASC,transaction_id ASC",
+            )
+        except Exception as exc:
+            # Older/testing schemas may predate the retained transaction payload.
+            # They keep correct aggregate cash totals but cannot claim side attribution.
+            try:
+                source_rows = _limited_rows(
+                    conn, "metals_xau_live_broker_transactions",
+                    "transaction_id,transaction_time,transaction_type,instrument,pl_gbp,financing_gbp,net_realized_gbp,synced_at_utc",
+                    "transaction_time ASC,transaction_id ASC",
+                )
+            except Exception:
+                raise exc
         try:
             epoch_row = conn.execute("SELECT value FROM metals_xau_live_runtime_state WHERE key='accounting_epoch_utc'").fetchone()
             epoch = str(dict(epoch_row).get("value")) if epoch_row else None
@@ -467,6 +479,9 @@ def build_bundle(core, xag_reader=None, now=None):
                 "invalid_transaction_ids": invalid_xau[:25], "accounting_epoch_valid": xau_good,
                 "all_time_since_epoch_gbp": net_xau,
                 "historical_broker_backfill_before_epoch_verified": False,
+                "per_side_long_vs_short_cash_attribution_verified": bool(
+                    xau and all(row["side_attribution"] in {"LONG", "SHORT"} for row in xau)
+                ),
                 "direction_attribution": {
                     "status": ("COMPLETE" if xau and all(
                         row["side_attribution"] in {"LONG", "SHORT"} for row in xau
