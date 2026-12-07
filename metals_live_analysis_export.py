@@ -206,26 +206,46 @@ _PROTECTION_FIELDS = [
 ]
 
 
-def _protection_observations(core):
-    """Export a sanitized, read-only timeline from persisted protection observations."""
+_PROTECTION_HISTORY_DAYS = 40
+
+
+def _protection_observations(core, now=None):
+    """Export a bounded, sanitized, read-only protection-observation window.
+
+    The manager-review table grows once per live review and can exceed the
+    full-history safety cap. Keep the complete recent window needed for monthly
+    research and expose any row-cap truncation explicitly instead of marking
+    the entire source unavailable.
+    """
+    now = now or datetime.now(timezone.utc)
+    cutoff = now.astimezone(timezone.utc) - timedelta(days=_PROTECTION_HISTORY_DAYS)
+    cutoff_text = cutoff.isoformat()
     out = []
     coverage = []
     sources = (
-        ("XAU", "metals_protection_observation_audit", "xau_sparse_hourly"),
-        ("XAU", "metals_xau_live_manager_reviews", "xau_live_manager_review"),
-        ("XAG", "metals_xag_live_execution_audit", "xag_signal_review"),
+        ("XAU", "metals_protection_observation_audit", "xau_sparse_hourly", "recorded_at_utc"),
+        ("XAU", "metals_xau_live_manager_reviews", "xau_live_manager_review", "created_at_utc"),
+        ("XAG", "metals_xag_live_execution_audit", "xag_signal_review", "created_at_utc"),
     )
-    for asset, table, source_kind in sources:
+    for asset, table, source_kind, time_column in sources:
         try:
+            # Source table and column names are fixed above, never caller input.
             with core.get_conn() as conn:
-                count_row = conn.execute("SELECT COUNT(*) AS n FROM " + table).fetchone()
+                count_row = conn.execute(
+                    "SELECT COUNT(*) AS n FROM " + table + " WHERE " + time_column + " >= ?",
+                    (cutoff_text,),
+                ).fetchone()
                 count = int(dict(count_row).get("n") or 0) if count_row else 0
-                if count > _MAX_ROWS:
-                    raise ValueError("protection_audit_exceeds_safe_full_history_cap")
-                order = "recorded_at_utc ASC,event_key ASC" if table == "metals_protection_observation_audit" else "id ASC"
+                if table == "metals_protection_observation_audit":
+                    order = "recorded_at_utc DESC,event_key DESC"
+                else:
+                    order = "created_at_utc DESC,id DESC"
                 raw_rows = [dict(row) for row in conn.execute(
-                    "SELECT * FROM " + table + " ORDER BY " + order
+                    "SELECT * FROM " + table + " WHERE " + time_column + " >= ? ORDER BY " + order + " LIMIT ?",
+                    (cutoff_text, _MAX_ROWS),
                 ).fetchall()]
+            truncated = count > len(raw_rows)
+            raw_rows.reverse()
             matched = 0
             for row in raw_rows:
                 if table == "metals_xag_live_execution_audit" and str(row.get("action") or "") != "protection_observation":
@@ -258,15 +278,23 @@ def _protection_observations(core):
                 matched += 1
             coverage.append({
                 "asset": asset, "source_table": table, "capture_style": source_kind,
-                "source_rows": count, "protection_observation_rows": matched,
-                "status": "AVAILABLE" if matched else "NO_OBSERVATION_ROWS_YET",
+                "history_start_utc": cutoff_text,
+                "history_days": _PROTECTION_HISTORY_DAYS,
+                "source_rows": count, "exported_source_rows": len(raw_rows),
+                "protection_observation_rows": matched,
+                "status": ("PARTIAL_ROW_CAP" if truncated else
+                           "AVAILABLE" if matched else "NO_OBSERVATION_ROWS_YET"),
+                "truncated": truncated, "row_limit": _MAX_ROWS,
                 "execution_authority": False,
             })
         except Exception as exc:
             coverage.append({
                 "asset": asset, "source_table": table, "capture_style": source_kind,
-                "source_rows": None, "protection_observation_rows": 0,
+                "history_start_utc": cutoff_text, "history_days": _PROTECTION_HISTORY_DAYS,
+                "source_rows": None, "exported_source_rows": 0,
+                "protection_observation_rows": 0,
                 "status": "SOURCE_UNAVAILABLE", "reason_type": type(exc).__name__,
+                "reason": str(exc)[:240],
                 "execution_authority": False,
             })
     coverage.extend([
@@ -569,7 +597,7 @@ def build_bundle(core, xag_reader=None, now=None):
         # research audit. Early 2R and graduated defence remain research-only
         # unless their own explicit activation records exist.
         try:
-            protection_rows, protection_coverage = _protection_observations(core)
+            protection_rows, protection_coverage = _protection_observations(core, now=now)
             _csv(zf, "live-metals-protection-observations.csv",
                  protection_rows, _PROTECTION_FIELDS)
             zf.writestr("live-metals-protection-coverage.json",
