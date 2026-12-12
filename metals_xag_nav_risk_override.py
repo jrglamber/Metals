@@ -201,6 +201,7 @@ def install(core, app):
                     "max_positions_operational_only":OPERATIONAL_MAX_OPEN}
         except Exception as exc:
             return {"ok":False, "installed":True, "version":VERSION,
+                    "cap_pct_nav":CAP_PCT_NAV,
                     "new_entries_fail_closed":True,
                     "reason":f"{type(exc).__name__}:{exc}"}
 
