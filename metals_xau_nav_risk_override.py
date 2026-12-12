@@ -181,11 +181,9 @@ def install(core, app):
                 return {"ok":True,"blocked":True,"reason":"xau_nav_budget_preflight_unavailable",
                         "asset":"XAUUSD","version":VERSION}
 
-    # Replaces only XAU cumulative-entry/funding and half-frequency vetoes.
-    # All other policy routers, direction checks, minimum size and exits remain in place.
-    adaptive.NORMAL_ALLOWANCE = 10**9
-    adaptive.FULL_SIZE_THROUGH_ORDINAL = 10**9
-    overflow.FULL_SIZE_THROUGH = 10**9
+    # Keep the existing cumulative-entry/funding and post-32 half-frequency
+    # restrictions. This overlay adds only the NAV budget and must not expand
+    # stacking capacity.
     core.execute_metals_demo_candidate = router
     core._XAU_NAV_BUDGET_INSTALLED = True
     core.METALS_XAU_NAV_BUDGET_VERSION = VERSION
