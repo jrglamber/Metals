@@ -60,12 +60,13 @@ def sizing_stub(units=1.0):
     return m
 
 class XagNavBudgetTests(unittest.TestCase):
-    def test_same_nominal_exposure_as_24_two_pound_trades(self):
-        self.assertEqual(gate.CAP_PCT_NAV,0.85)
-        self.assertAlmostEqual(5757.84*gate.CAP_PCT_NAV/100,48.94164)
+    def test_temporary_half_nav_budget(self):
+        self.assertEqual(gate.CAP_PCT_NAV,0.60)
+        self.assertAlmostEqual(5757.84*gate.CAP_PCT_NAV/100,34.54704)
     def test_budget_admits_and_blocks(self):
-        self.assertTrue(gate.allowed(30,2,5000))
-        self.assertFalse(gate.allowed(41,2,5000))
+        self.assertTrue(gate.allowed(28,2,5000))
+        self.assertFalse(gate.allowed(29,2,5000))
+        self.assertFalse(gate.allowed(31,1,5000))
         for bad in [(float("nan"),2,5000),(0,0,5000),(0,2,-1)]:
             with self.assertRaises(ValueError):
                 gate.allowed(*bad)
