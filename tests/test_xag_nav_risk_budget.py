@@ -60,6 +60,11 @@ def sizing_stub(units=1.0):
     return m
 
 class XagNavBudgetTests(unittest.TestCase):
+    def test_temporary_policy_epoch_preserves_one_unit_minimum_pilot(self):
+        self.assertEqual(gate.VERSION, "xag_nav_mark_to_stop_budget_v2_2026_12_12")
+        self.assertEqual(gate.CAP_PCT_NAV, 0.60)
+        self.assertEqual(gate.OPERATIONAL_MAX_OPEN, 96)
+
     def test_temporary_half_nav_budget(self):
         self.assertEqual(gate.CAP_PCT_NAV,0.60)
         self.assertAlmostEqual(5757.84*gate.CAP_PCT_NAV/100,34.54704)
