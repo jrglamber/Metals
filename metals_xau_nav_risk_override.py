@@ -134,6 +134,7 @@ def install(core, app):
                     "free_gbp":round(max(0,state["cap"]-state["used"]),2)}
         except Exception as exc:
             return {"ok":False, "active":True, "version":VERSION,
+                    "cap_pct_nav":CAP_PCT_NAV,
                     "new_entries_fail_closed":True,
                     "reason":f"{type(exc).__name__}:{exc}"}
 
