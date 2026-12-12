@@ -10,7 +10,7 @@ import math
 from datetime import datetime, timezone
 from typing import Any
 
-VERSION = "xag_nav_mark_to_stop_budget_v1_2026_11_23"
+VERSION = "xag_nav_mark_to_stop_budget_v2_2026_12_12"
 CAP_PCT_NAV = 0.60  # temporary user-approved half-risk entry allowance, 2026-12-12
 OPERATIONAL_MAX_OPEN = 96
 BUFFER = 1.10
