@@ -10,8 +10,8 @@ import math
 from datetime import datetime, timezone
 from typing import Any
 
-VERSION = "xag_nav_mark_to_stop_budget_v1_2026_11_23"
-CAP_PCT_NAV = 1.20  # user-approved NAV entry allowance, 2026-11-25
+VERSION = "xag_nav_mark_to_stop_budget_v2_2026_12_12"
+CAP_PCT_NAV = 0.60  # temporary user-approved half-risk entry allowance, 2026-12-12
 OPERATIONAL_MAX_OPEN = 96
 BUFFER = 1.10
 
@@ -201,6 +201,7 @@ def install(core, app):
                     "max_positions_operational_only":OPERATIONAL_MAX_OPEN}
         except Exception as exc:
             return {"ok":False, "installed":True, "version":VERSION,
+                    "cap_pct_nav":CAP_PCT_NAV,
                     "new_entries_fail_closed":True,
                     "reason":f"{type(exc).__name__}:{exc}"}
 

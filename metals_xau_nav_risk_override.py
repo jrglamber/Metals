@@ -4,8 +4,8 @@ import math
 import threading
 from datetime import datetime, timezone
 
-VERSION = "xau_nav_mark_to_stop_budget_v1_2026_11_23"
-CAP_PCT_NAV = 3.00  # user-approved NAV entry allowance, 2026-11-25
+VERSION = "xau_nav_mark_to_stop_budget_v2_2026_12_12"
+CAP_PCT_NAV = 1.50  # temporary user-approved half-risk entry allowance, 2026-12-12
 SLIPPAGE_BUFFER = 1.10
 _LOCK = threading.RLock()
 
@@ -134,6 +134,7 @@ def install(core, app):
                     "free_gbp":round(max(0,state["cap"]-state["used"]),2)}
         except Exception as exc:
             return {"ok":False, "active":True, "version":VERSION,
+                    "cap_pct_nav":CAP_PCT_NAV,
                     "new_entries_fail_closed":True,
                     "reason":f"{type(exc).__name__}:{exc}"}
 
@@ -180,11 +181,9 @@ def install(core, app):
                 return {"ok":True,"blocked":True,"reason":"xau_nav_budget_preflight_unavailable",
                         "asset":"XAUUSD","version":VERSION}
 
-    # Replaces only XAU cumulative-entry/funding and half-frequency vetoes.
-    # All other policy routers, direction checks, minimum size and exits remain in place.
-    adaptive.NORMAL_ALLOWANCE = 10**9
-    adaptive.FULL_SIZE_THROUGH_ORDINAL = 10**9
-    overflow.FULL_SIZE_THROUGH = 10**9
+    # Keep the existing cumulative-entry/funding and post-32 half-frequency
+    # restrictions. This overlay adds only the NAV budget and must not expand
+    # stacking capacity.
     core.execute_metals_demo_candidate = router
     core._XAU_NAV_BUDGET_INSTALLED = True
     core.METALS_XAU_NAV_BUDGET_VERSION = VERSION
