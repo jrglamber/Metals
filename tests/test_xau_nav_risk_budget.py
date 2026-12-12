@@ -48,9 +48,10 @@ def broker_stub(stop=4010):
 
 class XauBudgetTests(unittest.TestCase):
     def test_nav_percent_and_recycling(self):
-        self.assertEqual(gate.CAP_PCT_NAV,2.4)
-        self.assertFalse(gate.admission(118,5,5000))
-        self.assertTrue(gate.admission(114,5,5000))
+        self.assertEqual(gate.CAP_PCT_NAV,1.5)
+        self.assertFalse(gate.admission(71,5,5000))
+        self.assertTrue(gate.admission(70,5,5000))
+        self.assertFalse(gate.admission(76,1,5000))
     def test_invalid_values_never_admit(self):
         for values in [(float("nan"),1,5000),(0,-1,5000),(0,1,0)]:
             with self.assertRaises(ValueError):
