@@ -1,6 +1,7 @@
 """XAU live entries: broker-verified NAV budget; existing exits and XAG untouched."""
 from __future__ import annotations
 import math
+import os
 import threading
 from datetime import datetime, timezone
 
@@ -98,6 +99,27 @@ def next_order_risk(core, side, state):
         raise ValueError("new_xau_stop_already_crossed")
     return gap*units*state["fx"]*SLIPPAGE_BUFFER
 
+def entry_paused():
+    return os.getenv("METALS_XAU_ENTRY_PAUSED", "true").strip().lower() != "false"
+
+
+def paused_result():
+    return {"ok": False, "blocked": True, "skipped": True, "retryable": False,
+            "status_code": 0, "reason": "xau_entries_paused", "error": "xau_entries_paused"}
+
+
+def protect_entry_transport(request):
+    def guarded(path, method="GET", body=None):
+        if (entry_paused() and str(method).upper()=="POST"
+                and str(path).split("?")[0].rstrip("/").endswith("/orders")):
+            order = body.get("order") if isinstance(body,dict) else None
+            if isinstance(order,dict) and str(order.get("instrument","")).upper() in ("XAU_USD","XAUUSD"):
+                if str(order.get("positionFill","")).upper()!="REDUCE_ONLY" and str(order.get("type","")).upper() in ("MARKET","LIMIT","STOP","MARKET_IF_TOUCHED"):
+                    return paused_result()
+        return request(path, method, body)
+    return guarded
+
+
 def install(core, app):
     import metals_adaptive_stacking_override as adaptive
     import metals_adaptive_minimum_size_override as overflow
@@ -115,6 +137,8 @@ def install(core, app):
     if not callable(old_router) or not callable(getattr(core, "_metals_xau_side_sizing_preview", None)):
         raise RuntimeError("xau_live_router_or_sizing_missing")
 
+    core._metals_xau_live_request = protect_entry_transport(core._metals_xau_live_request)
+
     def status():
         try:
             state = broker_snapshot(core)
@@ -125,7 +149,7 @@ def install(core, app):
                     next_risks[side] = round(next_order_risk(core, side, state), 2)
                 except Exception:
                     next_risks[side] = None
-            return {"ok":True, "version":VERSION, "active":True,
+            return {"ok":True, "version":VERSION, "active":True, "entries_paused":entry_paused(),
                     "next_trade_buffered_risk_gbp":next_risks,
                     "risk_basis":"current_liquidation_quote_to_broker_stop",
                     "cap_pct_nav":CAP_PCT_NAV, "nav_gbp":round(state["nav"],2),
@@ -133,7 +157,7 @@ def install(core, app):
                     "cap_gbp":round(state["cap"],2),
                     "free_gbp":round(max(0,state["cap"]-state["used"]),2)}
         except Exception as exc:
-            return {"ok":False, "active":True, "version":VERSION,
+            return {"ok":False, "active":True, "entries_paused":entry_paused(), "version":VERSION,
                     "cap_pct_nav":CAP_PCT_NAV,
                     "new_entries_fail_closed":True,
                     "reason":f"{type(exc).__name__}:{exc}"}
@@ -147,6 +171,8 @@ def install(core, app):
                     raise ValueError("candidate_classification_unavailable")
                 if not adaptive._is_live_xau_candidate(core, c):
                     return old_router(int(raw_signal_id), source=source)
+                if entry_paused():
+                    return paused_result()
                 side = str(c.get("side") or "").lower()
                 if side not in {"long","short"}:
                     raise ValueError("invalid_live_xau_side")
@@ -189,7 +215,7 @@ def install(core, app):
     core.METALS_XAU_NAV_BUDGET_VERSION = VERSION
     app.add_api_route("/api/xau-nav-budget",status,methods=["GET"],include_in_schema=False)
     promote_read_only_route(app,"/api/xau-nav-budget",status)
-    return {"installed":True,"version":VERSION,"cap_pct_nav":CAP_PCT_NAV,
+    return {"installed":True,"entries_paused":entry_paused(),"version":VERSION,"cap_pct_nav":CAP_PCT_NAV,
             "risk_basis":"current_liquidation_quote_to_broker_stop",
             "new_xau_entries_fail_closed":True,
             "replaces":["20_plus_2R_funding","post_32_half_frequency"],

@@ -88,5 +88,19 @@ class XauBudgetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"links_disagree"):
                 gate.broker_snapshot(WrongCore())
 
+class EntryPause(unittest.TestCase):
+    def test_pause(self):
+        call=gate.protect_entry_transport(lambda *a: "passed")
+        with patch.dict("os.environ",{},clear=True):
+            for units in ("1","-1"):
+                order={"instrument":"XAU_USD","type":"MARKET","units":units}
+                self.assertTrue(call("/orders","POST",{"order":order})["blocked"])
+                order["positionFill"]="REDUCE_ONLY"
+                self.assertEqual(call("/orders","POST",{"order":order}),"passed")
+            self.assertEqual(call("/trades/1/close","PUT",{}),"passed")
+            self.assertEqual(call("/trades/1/orders","PUT",{}),"passed")
+            self.assertEqual(call("/orders","POST",{"order":{"instrument":"XAG_USD","type":"MARKET"}}),"passed")
+            self.assertEqual(call("/openTrades"),"passed")
+
 if __name__=="__main__":
     unittest.main()
